@@ -2,13 +2,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
-from typing import List
+from typing import List, Dict, Optional
 from ortools.sat.python import cp_model
 
 app = FastAPI(
     title="しふと帳 - 最適化バックエンド API",
-    description="詳細条件設定・カレンダー休み選択対応版",
-    version="3.0.0"
+    description="曜日・日別勤務時間指定＆カレンダー曜日表示対応版",
+    version="4.0.0"
 )
 
 app.add_middleware(
@@ -32,6 +32,9 @@ class JobInfo(BaseModel):
 class OptimizationRequest(BaseModel):
     target_amount: int = Field(..., ge=0)
     days_in_month: int = Field(30, ge=28, le=31)
+    start_weekday: int = Field(0, ge=0, le=6)  # 0=日, 1=月, ..., 6=土
+    weekday_hours: Dict[str, int] = Field(default_factory=dict)  # キー "0"〜"6" -> 時間(0〜16)
+    day_custom_hours: Dict[str, int] = Field(default_factory=dict)  # キー "0"〜"30" -> 時間(0〜16)
     jobs: List[JobInfo]
     unavailable_days: List[int] = []  # 0-indexed day numbers (0 = 1日目)
     max_shifts_per_week_total: int = Field(5, ge=0, le=7)
@@ -40,6 +43,23 @@ class OptimizationRequest(BaseModel):
 def save_results_to_supabase(user_id: str, result_data: dict):
     print(f"[Supabase DB] 保存完了: 予想総額={result_data.get('total_earned')}円, 日数={result_data.get('total_shifts')}日")
     return True
+
+
+def resolve_day_allowed_hours(day_idx: int, req: OptimizationRequest) -> int:
+    """その日に出勤できる最大時間（0なら出勤不可）を決定する"""
+    if day_idx in set(req.unavailable_days):
+        return 0
+
+    day_key = str(day_idx)
+    if day_key in req.day_custom_hours:
+        return max(0, min(16, int(req.day_custom_hours[day_key])))
+
+    weekday_idx = (req.start_weekday + day_idx) % 7
+    wd_key = str(weekday_idx)
+    if wd_key in req.weekday_hours:
+        return max(0, min(16, int(req.weekday_hours[wd_key])))
+
+    return 5
 
 
 @app.post("/api/optimize", summary="シフト最適化計算")
@@ -54,15 +74,17 @@ def optimize_shifts(req: OptimizationRequest):
 
         # 変数: shift[d, j] = 1 なら d日目(0始まり)にバイトjに入る
         shift = {}
+        day_hours_map: Dict[int, int] = {}
         for d in range(num_days):
+            day_hours_map[d] = resolve_day_allowed_hours(d, req)
             for j in range(num_jobs):
                 shift[d, j] = model.NewBoolVar(f"shift_d{d}_j{j}")
 
-        # 1. 休み希望日は出勤不可
-        unavailable_set = set(d for d in req.unavailable_days if 0 <= d < num_days)
-        for d in unavailable_set:
-            for j in range(num_jobs):
-                model.Add(shift[d, j] == 0)
+        # 1. 勤務可能時間が0の日（休み希望・曜日設定0・日別指定0）は出勤不可
+        for d in range(num_days):
+            if day_hours_map[d] <= 0:
+                for j in range(num_jobs):
+                    model.Add(shift[d, j] == 0)
 
         # 2. 1日に最大1シフトまで
         for d in range(num_days):
@@ -82,20 +104,28 @@ def optimize_shifts(req: OptimizationRequest):
                 model.Add(sum(week_job) <= job.max_days_per_week)
 
         # 4. 給与計算と目標金額制約
-        job_incomes = [job.hourly_wage * job.hours_per_shift for job in req.jobs]
+        # その日に実際に働く時間は「その日の設定時間」と「バイトの標準時間」の小さい方（または設定時間）を採用
+        shift_incomes = {}
+        shift_hours_val = {}
+        for d in range(num_days):
+            allowed_h = day_hours_map[d]
+            for j_idx, job in enumerate(req.jobs):
+                actual_h = min(allowed_h, job.hours_per_shift) if allowed_h > 0 else 0
+                shift_hours_val[d, j_idx] = actual_h
+                shift_incomes[d, j_idx] = actual_h * job.hourly_wage
+
         total_earned = sum(
-            shift[d, j_idx] * job_incomes[j_idx]
+            shift[d, j_idx] * shift_incomes[d, j_idx]
             for d in range(num_days)
             for j_idx in range(num_jobs)
         )
         model.Add(total_earned >= req.target_amount)
 
         # 5. 目的関数：優先度が高いバイトを優先しつつ、無駄な出勤日数を抑える
-        # 優先度(1〜5)に応じてスコアを加算し、1シフトあたりの固定ペナルティを引く
         objective_terms = []
         for d in range(num_days):
             for j_idx, job in enumerate(req.jobs):
-                score = job.priority * 2000 + job_incomes[j_idx] - 1500
+                score = job.priority * 2000 + shift_incomes[d, j_idx] - 1500
                 objective_terms.append(shift[d, j_idx] * score)
         model.Maximize(sum(objective_terms))
 
@@ -107,24 +137,30 @@ def optimize_shifts(req: OptimizationRequest):
             schedule_result = []
             actual_earned = 0
             total_shifts = 0
+            total_hours = 0
             job_summary = {
-                job.job_id: {"name": job.name, "shifts": 0, "earned": 0}
+                job.job_id: {"name": job.name, "shifts": 0, "hours": 0, "earned": 0}
                 for job in req.jobs
             }
 
             for d in range(num_days):
                 for j_idx, job in enumerate(req.jobs):
                     if solver.Value(shift[d, j_idx]) == 1:
-                        earned_amount = job.hourly_wage * job.hours_per_shift
+                        h = shift_hours_val[d, j_idx]
+                        earned_amount = shift_incomes[d, j_idx]
                         actual_earned += earned_amount
                         total_shifts += 1
+                        total_hours += h
                         job_summary[job.job_id]["shifts"] += 1
+                        job_summary[job.job_id]["hours"] += h
                         job_summary[job.job_id]["earned"] += earned_amount
+                        weekday_idx = (req.start_weekday + d) % 7
                         schedule_result.append({
                             "day": d + 1,
+                            "weekday": weekday_idx,
                             "job_id": job.job_id,
                             "job_name": job.name,
-                            "hours": job.hours_per_shift,
+                            "hours": h,
                             "earned": earned_amount
                         })
 
@@ -138,6 +174,7 @@ def optimize_shifts(req: OptimizationRequest):
                 "achievement_rate": achievement_rate,
                 "shortfall": shortfall,
                 "total_shifts": total_shifts,
+                "total_hours": total_hours,
                 "job_summary": list(job_summary.values()),
                 "schedule": schedule_result
             }
@@ -147,7 +184,7 @@ def optimize_shifts(req: OptimizationRequest):
 
         raise HTTPException(
             status_code=422,
-            detail="指定された条件ではシフトを組めませんでした。目標金額を下げるか、休み希望日・週上限を見直してください。"
+            detail="指定された条件ではシフトを組めませんでした。目標金額を下げるか、曜日・日別の勤務時間を増やしてください。"
         )
 
     except HTTPException:
@@ -256,6 +293,36 @@ def read_root():
             grid-template-columns: 1fr 1fr;
             gap: 10px;
         }
+        .weekday-grid {
+            display: grid;
+            grid-template-columns: repeat(7, 1fr);
+            gap: 6px;
+            margin-top: 6px;
+        }
+        .weekday-box {
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            border-radius: 10px;
+            padding: 6px 2px;
+            text-align: center;
+        }
+        .weekday-label {
+            font-size: 11px;
+            font-weight: 700;
+            margin-bottom: 4px;
+        }
+        .weekday-label.sun { color: #dc2626; }
+        .weekday-label.sat { color: #2563eb; }
+        .weekday-input {
+            width: 100%;
+            padding: 6px 2px;
+            text-align: center;
+            font-size: 12px;
+            font-weight: 700;
+            border-radius: 6px;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+        }
         .form-group { margin-bottom: 12px; }
         label {
             display: block;
@@ -333,7 +400,7 @@ def read_root():
             border-radius: 8px;
             padding: 6px 2px;
             text-align: center;
-            min-height: 50px;
+            min-height: 58px;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
@@ -348,10 +415,19 @@ def read_root():
             background: #fef2f2;
             border-color: #fca5a5;
         }
+        .cal-day.custom-hours {
+            border-color: #60a5fa;
+            background: #eff6ff;
+        }
         .day-num {
-            font-size: 12px;
+            font-size: 11px;
             font-weight: 700;
             color: #334155;
+        }
+        .day-w {
+            font-size: 9px;
+            color: #64748b;
+            font-weight: 600;
         }
         .shift-tag {
             font-size: 9px;
@@ -370,6 +446,19 @@ def read_root():
             background: #fee2e2;
             color: #b91c1c;
         }
+        .cal-day.custom-hours:not(.rest-day) .shift-tag {
+            background: #dbeafe;
+            color: #1d4ed8;
+        }
+        .day-editor {
+            margin-top: 10px;
+            padding: 12px;
+            background: #f8fafc;
+            border: 1px solid #cbd5e1;
+            border-radius: 12px;
+            display: none;
+        }
+        .day-editor.active { display: block; }
         .summary-row {
             display: flex;
             justify-content: space-between;
@@ -432,8 +521,8 @@ def read_root():
                             <div class="stat-val" id="totalShifts">0日</div>
                         </div>
                         <div class="stat-box">
-                            <div class="stat-label">休み希望</div>
-                            <div class="stat-val" style="color:#dc2626;" id="restCount">0日</div>
+                            <div class="stat-label">総勤務時間</div>
+                            <div class="stat-val" style="color:#15803d;" id="totalHours">0h</div>
                         </div>
                     </div>
                 </div>
@@ -456,16 +545,16 @@ def read_root():
                         <span style="font-size:12px; color:#64748b;" id="calDaysLabel">30日間</span>
                     </div>
                     <div style="display:grid; grid-template-columns: repeat(7, 1fr); text-align:center; font-size:11px; color:#94a3b8; font-weight:700; margin:8px 0 4px;">
-                        <div>日</div><div>月</div><div>火</div><div>水</div><div>木</div><div>金</div><div>土</div>
+                        <div style="color:#dc2626;">日</div><div>月</div><div>火</div><div>水</div><div>木</div><div>金</div><div style="color:#2563eb;">土</div>
                     </div>
                     <div class="calendar-grid" id="mainCalendarGrid"></div>
                 </div>
             </div>
 
-            <!-- ③ 条件・休み設定 -->
+            <!-- ③ 条件・曜日・日別時間設定 -->
             <div id="tab-settings" class="tab-content">
                 <div class="card">
-                    <h3 class="card-title">🎯 目標・期間・週上限</h3>
+                    <h3 class="card-title">🎯 目標・期間・開始曜日・週上限</h3>
                     <div class="form-grid-2">
                         <div class="form-group">
                             <label>今月の目標金額 (円)</label>
@@ -473,29 +562,76 @@ def read_root():
                         </div>
                         <div class="form-group">
                             <label>対象日数</label>
-                            <select id="daysInMonth" onchange="onDaysChange()">
+                            <select id="daysInMonth" onchange="onCalendarConfigChange()">
                                 <option value="28">28日</option>
                                 <option value="30" selected>30日</option>
                                 <option value="31">31日</option>
                             </select>
                         </div>
                     </div>
-                    <div class="form-group">
-                        <label>週全体の最大出勤日数 (日/週)</label>
-                        <input type="number" id="maxShiftsPerWeekTotal" value="5" min="1" max="7">
+                    <div class="form-grid-2">
+                        <div class="form-group">
+                            <label>1日目の曜日</label>
+                            <select id="startWeekday" onchange="onCalendarConfigChange()">
+                                <option value="0" selected>日曜日</option>
+                                <option value="1">月曜日</option>
+                                <option value="2">火曜日</option>
+                                <option value="3">水曜日</option>
+                                <option value="4">木曜日</option>
+                                <option value="5">金曜日</option>
+                                <option value="6">土曜日</option>
+                            </select>
+                        </div>
+                        <div class="form-group">
+                            <label>週全体の最大出勤 (日/週)</label>
+                            <input type="number" id="maxShiftsPerWeekTotal" value="5" min="1" max="7">
+                        </div>
                     </div>
                 </div>
 
                 <div class="card">
-                    <h3 class="card-title">🚫 休み希望日をカレンダーから選択</h3>
+                    <h3 class="card-title">🕒 曜日ごとの入れる時間 (0〜16h)</h3>
                     <div style="font-size:12px; color:#64748b; margin-bottom:6px;">
-                        日付をタップすると「休み希望（赤）」を切り替えられます。
+                        曜日ごとに入れる時間を設定できます（0にするとその曜日は休み扱い）。
+                    </div>
+                    <div class="weekday-grid" id="weekdayHoursGrid"></div>
+                </div>
+
+                <div class="card">
+                    <h3 class="card-title">🚫 休み・日にちごとの入れる時間カレンダー</h3>
+                    <div style="font-size:12px; color:#64748b; margin-bottom:6px;">
+                        日付をタップすると、その日に入れる時間や「休み」を個別に設定できます。
+                    </div>
+                    <div style="display:grid; grid-template-columns: repeat(7, 1fr); text-align:center; font-size:11px; color:#94a3b8; font-weight:700; margin-bottom:4px;">
+                        <div style="color:#dc2626;">日</div><div>月</div><div>火</div><div>水</div><div>木</div><div>金</div><div style="color:#2563eb;">土</div>
                     </div>
                     <div class="calendar-grid" id="holidayPickerGrid"></div>
+
+                    <div class="day-editor" id="dayEditor">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                            <strong style="font-size:13px; color:#0f172a;" id="editingDayTitle">1日 (日) の設定</strong>
+                            <button type="button" class="btn-remove" style="background:#e2e8f0; color:#334155;" onclick="closeDayEditor()">閉じる</button>
+                        </div>
+                        <div class="form-group" style="margin-bottom:8px;">
+                            <label>この日に入れる時間</label>
+                            <select id="dayHourSelect" onchange="applyDayHourSelection()">
+                                <option value="auto">曜日設定に従う（標準）</option>
+                                <option value="0">休み（0時間）</option>
+                                <option value="2">2時間</option>
+                                <option value="3">3時間</option>
+                                <option value="4">4時間</option>
+                                <option value="5">5時間</option>
+                                <option value="6">6時間</option>
+                                <option value="7">7時間</option>
+                                <option value="8">8時間</option>
+                            </select>
+                        </div>
+                        <button type="button" class="btn-add" style="margin-bottom:0;" onclick="toggleDayRest()">休み希望をトグル切替</button>
+                    </div>
                 </div>
 
                 <div class="card">
-                    <h3 class="card-title">🏪 バイト先条件（時給・時間・上限・優先度）</h3>
+                    <h3 class="card-title">🏪 バイト先条件（時給・標準時間・上限・優先度）</h3>
                     <div id="jobsContainer"></div>
                     <button type="button" class="btn-add" onclick="addJobRow()">＋ バイト先を追加する</button>
                 </div>
@@ -521,8 +657,15 @@ def read_root():
     </div>
 
     <script>
-        // 休み希望日（0始まり: 4 = 5日目）
+        const WEEKDAY_NAMES = ['日', '月', '火', '水', '木', '金', '土'];
+
+        // 休み希望日（0始まり）
         let unavailableDays = new Set([4, 11, 14, 19]);
+        // 曜日ごとの入れる時間（0=日 〜 6=土）
+        let weekdayHours = { 0: 6, 1: 4, 2: 4, 3: 4, 4: 4, 5: 5, 6: 6 };
+        // 日にちごとの入れる時間指定（0始まり -> 時間）
+        let dayCustomHours = {};
+        let selectedDayIndex = null;
         let latestSchedule = [];
         let jobCounter = 0;
 
@@ -534,6 +677,7 @@ def read_root():
             if (tabName === 'calendar') {
                 renderMainCalendar();
             } else if (tabName === 'settings') {
+                renderWeekdayHoursInputs();
                 renderHolidayPicker();
             }
         }
@@ -542,10 +686,110 @@ def read_root():
             return parseInt(document.getElementById('daysInMonth').value, 10) || 30;
         }
 
-        function onDaysChange() {
+        function getStartWeekday() {
+            return parseInt(document.getElementById('startWeekday').value, 10) || 0;
+        }
+
+        function getWeekdayForDay(dayIdx) {
+            return (getStartWeekday() + dayIdx) % 7;
+        }
+
+        function onCalendarConfigChange() {
             const days = getDaysInMonth();
             document.getElementById('calDaysLabel').innerText = days + '日間';
             unavailableDays = new Set([...unavailableDays].filter(d => d < days));
+            const nextCustom = {};
+            Object.keys(dayCustomHours).forEach(k => {
+                const n = parseInt(k, 10);
+                if (!isNaN(n) && n < days) nextCustom[n] = dayCustomHours[k];
+            });
+            dayCustomHours = nextCustom;
+            if (selectedDayIndex !== null && selectedDayIndex >= days) {
+                closeDayEditor();
+            }
+            renderHolidayPicker();
+            renderMainCalendar();
+        }
+
+        function renderWeekdayHoursInputs() {
+            const grid = document.getElementById('weekdayHoursGrid');
+            grid.innerHTML = '';
+            for (let w = 0; w < 7; w++) {
+                const box = document.createElement('div');
+                box.className = 'weekday-box';
+
+                const lbl = document.createElement('div');
+                lbl.className = 'weekday-label' + (w === 0 ? ' sun' : w === 6 ? ' sat' : '');
+                lbl.innerText = WEEKDAY_NAMES[w];
+
+                const inp = document.createElement('input');
+                inp.type = 'number';
+                inp.min = '0';
+                inp.max = '16';
+                inp.className = 'weekday-input';
+                inp.value = weekdayHours[w] ?? 5;
+                inp.onchange = () => {
+                    const v = Math.max(0, Math.min(16, parseInt(inp.value, 10) || 0));
+                    inp.value = v;
+                    weekdayHours[w] = v;
+                    renderHolidayPicker();
+                };
+
+                box.appendChild(lbl);
+                box.appendChild(inp);
+                grid.appendChild(box);
+            }
+        }
+
+        function openDayEditor(dayIdx) {
+            selectedDayIndex = dayIdx;
+            const wName = WEEKDAY_NAMES[getWeekdayForDay(dayIdx)];
+            document.getElementById('editingDayTitle').innerText = `${dayIdx + 1}日 (${wName}) の時間設定`;
+
+            const sel = document.getElementById('dayHourSelect');
+            if (unavailableDays.has(dayIdx)) {
+                sel.value = '0';
+            } else if (dayCustomHours[dayIdx] !== undefined) {
+                sel.value = String(dayCustomHours[dayIdx]);
+            } else {
+                sel.value = 'auto';
+            }
+            document.getElementById('dayEditor').classList.add('active');
+        }
+
+        function closeDayEditor() {
+            selectedDayIndex = null;
+            document.getElementById('dayEditor').classList.remove('active');
+        }
+
+        function applyDayHourSelection() {
+            if (selectedDayIndex === null) return;
+            const val = document.getElementById('dayHourSelect').value;
+            if (val === 'auto') {
+                unavailableDays.delete(selectedDayIndex);
+                delete dayCustomHours[selectedDayIndex];
+            } else if (val === '0') {
+                unavailableDays.add(selectedDayIndex);
+                dayCustomHours[selectedDayIndex] = 0;
+            } else {
+                unavailableDays.delete(selectedDayIndex);
+                dayCustomHours[selectedDayIndex] = parseInt(val, 10);
+            }
+            renderHolidayPicker();
+        }
+
+        function toggleDayRest() {
+            if (selectedDayIndex === null) return;
+            if (unavailableDays.has(selectedDayIndex)) {
+                unavailableDays.delete(selectedDayIndex);
+                if (dayCustomHours[selectedDayIndex] === 0) {
+                    delete dayCustomHours[selectedDayIndex];
+                }
+            } else {
+                unavailableDays.add(selectedDayIndex);
+                dayCustomHours[selectedDayIndex] = 0;
+            }
+            openDayEditor(selectedDayIndex);
             renderHolidayPicker();
         }
 
@@ -555,27 +799,26 @@ def read_root():
             grid.innerHTML = '';
 
             for (let d = 0; d < days; d++) {
-                const isRest = unavailableDays.has(d);
-                const cell = document.createElement('div');
-                cell.className = 'cal-day' + (isRest ? ' rest-day' : '');
-                cell.onclick = () => {
-                    if (unavailableDays.has(d)) {
-                        unavailableDays.delete(d);
-                    } else {
-                        unavailableDays.add(d);
-                    }
-                    renderHolidayPicker();
-                };
+                const wName = WEEKDAY_NAMES[getWeekdayForDay(d)];
+                const isRest = unavailableDays.has(d) || dayCustomHours[d] === 0;
+                const hasCustom = !isRest && dayCustomHours[d] !== undefined;
+                const effectiveHours = isRest
+                    ? 0
+                    : (dayCustomHours[d] !== undefined ? dayCustomHours[d] : (weekdayHours[getWeekdayForDay(d)] ?? 5));
 
-                const num = document.createElement('div');
-                num.className = 'day-num';
-                num.innerText = d + 1;
+                const cell = document.createElement('div');
+                cell.className = 'cal-day' + (isRest ? ' rest-day' : hasCustom ? ' custom-hours' : '');
+                cell.onclick = () => openDayEditor(d);
+
+                const top = document.createElement('div');
+                top.className = 'day-num';
+                top.innerHTML = `${d + 1}<span class="day-w">(${wName})</span>`;
 
                 const tag = document.createElement('div');
                 tag.className = 'shift-tag';
-                tag.innerText = isRest ? '休み' : '可';
+                tag.innerText = isRest ? '休み' : `${effectiveHours}h`;
 
-                cell.appendChild(num);
+                cell.appendChild(top);
                 cell.appendChild(tag);
                 grid.appendChild(cell);
             }
@@ -611,7 +854,7 @@ def read_root():
                 </div>
                 <div class="form-grid-2">
                     <div class="form-group">
-                        <label>1回の勤務時間 (h)</label>
+                        <label>標準勤務時間 (h)</label>
                         <input type="number" class="job-hours" value="${hours}" min="1" max="16">
                     </div>
                     <div class="form-group">
@@ -657,6 +900,7 @@ def read_root():
         async function calculateShifts() {
             const targetAmount = parseInt(document.getElementById('targetAmount').value, 10) || 0;
             const daysInMonth = getDaysInMonth();
+            const startWeekday = getStartWeekday();
             const maxShiftsTotal = parseInt(document.getElementById('maxShiftsPerWeekTotal').value, 10) || 5;
             const jobs = collectJobs();
 
@@ -665,9 +909,22 @@ def read_root():
                 return false;
             }
 
+            const wdPayload = {};
+            Object.keys(weekdayHours).forEach(k => {
+                wdPayload[String(k)] = parseInt(weekdayHours[k], 10) || 0;
+            });
+
+            const dayPayload = {};
+            Object.keys(dayCustomHours).forEach(k => {
+                dayPayload[String(k)] = parseInt(dayCustomHours[k], 10) || 0;
+            });
+
             const payload = {
                 target_amount: targetAmount,
                 days_in_month: daysInMonth,
+                start_weekday: startWeekday,
+                weekday_hours: wdPayload,
+                day_custom_hours: dayPayload,
                 jobs: jobs,
                 unavailable_days: Array.from(unavailableDays),
                 max_shifts_per_week_total: maxShiftsTotal
@@ -689,7 +946,7 @@ def read_root():
                 document.getElementById('totalEarned').innerText = '¥' + data.total_earned.toLocaleString();
                 document.getElementById('achievementRate').innerText = data.achievement_rate + '%';
                 document.getElementById('totalShifts').innerText = data.total_shifts + '日';
-                document.getElementById('restCount').innerText = unavailableDays.size + '日';
+                document.getElementById('totalHours').innerText = (data.total_hours ?? 0) + 'h';
 
                 const remainText = data.shortfall > 0
                     ? 'あと ¥' + data.shortfall.toLocaleString()
@@ -721,7 +978,7 @@ def read_root():
             }
             box.innerHTML = summaryList.map(item => `
                 <div class="summary-row">
-                    <div><strong>${item.name}</strong> <span style="color:#64748b;">(${item.shifts}日)</span></div>
+                    <div><strong>${item.name}</strong> <span style="color:#64748b;">(${item.shifts}日 / ${item.hours ?? 0}h)</span></div>
                     <div style="font-weight:700; color:#15803d;">¥${item.earned.toLocaleString()}</div>
                 </div>
             `).join('');
@@ -734,19 +991,20 @@ def read_root():
 
             const shiftMap = {};
             latestSchedule.forEach(s => {
-                shiftMap[s.day] = s.job_name;
+                shiftMap[s.day] = s;
             });
 
             for (let d = 1; d <= days; d++) {
+                const wName = WEEKDAY_NAMES[getWeekdayForDay(d - 1)];
                 const cell = document.createElement('div');
                 cell.className = 'cal-day';
 
                 const num = document.createElement('div');
                 num.className = 'day-num';
-                num.innerText = d;
+                num.innerHTML = `${d}<span class="day-w">(${wName})</span>`;
                 cell.appendChild(num);
 
-                if (unavailableDays.has(d - 1)) {
+                if (unavailableDays.has(d - 1) || dayCustomHours[d - 1] === 0) {
                     cell.classList.add('rest-day');
                     const tag = document.createElement('div');
                     tag.className = 'shift-tag';
@@ -756,7 +1014,7 @@ def read_root():
                     cell.classList.add('has-shift');
                     const tag = document.createElement('div');
                     tag.className = 'shift-tag';
-                    tag.innerText = shiftMap[d];
+                    tag.innerText = `${shiftMap[d].job_name} ${shiftMap[d].hours}h`;
                     cell.appendChild(tag);
                 }
 
@@ -767,6 +1025,7 @@ def read_root():
         window.onload = () => {
             addJobRow({ job_id: 'job_a', name: 'カフェA', hourly_wage: 1200, hours_per_shift: 5, max_days_per_week: 3, priority: 4 });
             addJobRow({ job_id: 'job_b', name: '居酒屋B', hourly_wage: 1400, hours_per_shift: 5, max_days_per_week: 3, priority: 3 });
+            renderWeekdayHoursInputs();
             renderHolidayPicker();
             calculateShifts();
         };
