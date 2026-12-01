@@ -2,13 +2,13 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
-from typing import List, Dict, Optional
+from typing import List, Dict
 from ortools.sat.python import cp_model
 
 app = FastAPI(
     title="しふと帳 - 最適化バックエンド API",
-    description="曜日・日別勤務時間指定＆カレンダー曜日表示対応版",
-    version="4.0.0"
+    description="休みカレンダータップ修正・曜日＆日別時間帯指定対応版",
+    version="4.1.0"
 )
 
 app.add_middleware(
@@ -34,7 +34,9 @@ class OptimizationRequest(BaseModel):
     days_in_month: int = Field(30, ge=28, le=31)
     start_weekday: int = Field(0, ge=0, le=6)  # 0=日, 1=月, ..., 6=土
     weekday_hours: Dict[str, int] = Field(default_factory=dict)  # キー "0"〜"6" -> 時間(0〜16)
+    weekday_timeslots: Dict[str, str] = Field(default_factory=dict)  # キー "0"〜"6" -> 時間帯コード
     day_custom_hours: Dict[str, int] = Field(default_factory=dict)  # キー "0"〜"30" -> 時間(0〜16)
+    day_custom_timeslots: Dict[str, str] = Field(default_factory=dict)  # キー "0"〜"30" -> 時間帯コード
     jobs: List[JobInfo]
     unavailable_days: List[int] = []  # 0-indexed day numbers (0 = 1日目)
     max_shifts_per_week_total: int = Field(5, ge=0, le=7)
@@ -62,6 +64,20 @@ def resolve_day_allowed_hours(day_idx: int, req: OptimizationRequest) -> int:
     return 5
 
 
+def resolve_day_timeslot(day_idx: int, req: OptimizationRequest) -> str:
+    """その日の入れる時間帯を決定する"""
+    day_key = str(day_idx)
+    if day_key in req.day_custom_timeslots and req.day_custom_timeslots[day_key]:
+        return req.day_custom_timeslots[day_key]
+
+    weekday_idx = (req.start_weekday + day_idx) % 7
+    wd_key = str(weekday_idx)
+    if wd_key in req.weekday_timeslots and req.weekday_timeslots[wd_key]:
+        return req.weekday_timeslots[wd_key]
+
+    return "any"
+
+
 @app.post("/api/optimize", summary="シフト最適化計算")
 def optimize_shifts(req: OptimizationRequest):
     try:
@@ -72,11 +88,12 @@ def optimize_shifts(req: OptimizationRequest):
         num_days = req.days_in_month
         num_jobs = len(req.jobs)
 
-        # 変数: shift[d, j] = 1 なら d日目(0始まり)にバイトjに入る
         shift = {}
         day_hours_map: Dict[int, int] = {}
+        day_slot_map: Dict[int, str] = {}
         for d in range(num_days):
             day_hours_map[d] = resolve_day_allowed_hours(d, req)
+            day_slot_map[d] = resolve_day_timeslot(d, req)
             for j in range(num_jobs):
                 shift[d, j] = model.NewBoolVar(f"shift_d{d}_j{j}")
 
@@ -104,7 +121,6 @@ def optimize_shifts(req: OptimizationRequest):
                 model.Add(sum(week_job) <= job.max_days_per_week)
 
         # 4. 給与計算と目標金額制約
-        # その日に実際に働く時間は「その日の設定時間」と「バイトの標準時間」の小さい方（または設定時間）を採用
         shift_incomes = {}
         shift_hours_val = {}
         for d in range(num_days):
@@ -158,6 +174,7 @@ def optimize_shifts(req: OptimizationRequest):
                         schedule_result.append({
                             "day": d + 1,
                             "weekday": weekday_idx,
+                            "timeslot": day_slot_map[d],
                             "job_id": job.job_id,
                             "job_name": job.name,
                             "hours": h,
@@ -246,7 +263,7 @@ def read_root():
             flex: 1;
             overflow-y: auto;
             padding: 16px;
-            padding-bottom: 84px;
+            padding-bottom: 96px;
         }
         .tab-content { display: none; }
         .tab-content.active { display: block; }
@@ -293,33 +310,44 @@ def read_root():
             grid-template-columns: 1fr 1fr;
             gap: 10px;
         }
-        .weekday-grid {
-            display: grid;
-            grid-template-columns: repeat(7, 1fr);
-            gap: 6px;
+        .weekday-list {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
             margin-top: 6px;
         }
-        .weekday-box {
+        .weekday-row {
+            display: grid;
+            grid-template-columns: 44px 72px 1fr;
+            gap: 8px;
+            align-items: center;
             background: #f8fafc;
             border: 1px solid #e2e8f0;
             border-radius: 10px;
-            padding: 6px 2px;
-            text-align: center;
+            padding: 8px 10px;
         }
         .weekday-label {
-            font-size: 11px;
+            font-size: 13px;
             font-weight: 700;
-            margin-bottom: 4px;
+            text-align: center;
         }
         .weekday-label.sun { color: #dc2626; }
         .weekday-label.sat { color: #2563eb; }
         .weekday-input {
             width: 100%;
-            padding: 6px 2px;
+            padding: 6px 4px;
             text-align: center;
-            font-size: 12px;
+            font-size: 13px;
             font-weight: 700;
-            border-radius: 6px;
+            border-radius: 8px;
+            border: 1px solid #cbd5e1;
+            background: #ffffff;
+        }
+        .weekday-slot-select {
+            width: 100%;
+            padding: 6px 8px;
+            font-size: 12px;
+            border-radius: 8px;
             border: 1px solid #cbd5e1;
             background: #ffffff;
         }
@@ -358,7 +386,7 @@ def read_root():
             color: #b91c1c;
             border: none;
             border-radius: 6px;
-            padding: 4px 8px;
+            padding: 5px 10px;
             font-size: 11px;
             font-weight: 600;
             cursor: pointer;
@@ -396,16 +424,23 @@ def read_root():
         }
         .cal-day {
             background: #f8fafc;
-            border: 1px solid #e2e8f0;
+            border: 1px solid #cbd5e1;
             border-radius: 8px;
             padding: 6px 2px;
             text-align: center;
-            min-height: 58px;
+            min-height: 62px;
             display: flex;
             flex-direction: column;
             justify-content: space-between;
             cursor: pointer;
             user-select: none;
+            -webkit-tap-highlight-color: rgba(37, 99, 235, 0.15);
+            position: relative;
+            z-index: 1;
+        }
+        .cal-day.selected-day {
+            outline: 2px solid #2563eb;
+            outline-offset: -1px;
         }
         .cal-day.has-shift {
             background: #f0fdf4;
@@ -423,11 +458,13 @@ def read_root():
             font-size: 11px;
             font-weight: 700;
             color: #334155;
+            pointer-events: none;
         }
         .day-w {
             font-size: 9px;
             color: #64748b;
             font-weight: 600;
+            pointer-events: none;
         }
         .shift-tag {
             font-size: 9px;
@@ -437,6 +474,7 @@ def read_root():
             overflow: hidden;
             text-overflow: ellipsis;
             white-space: nowrap;
+            pointer-events: none;
         }
         .cal-day.has-shift .shift-tag {
             background: #dcfce7;
@@ -451,12 +489,14 @@ def read_root():
             color: #1d4ed8;
         }
         .day-editor {
-            margin-top: 10px;
+            margin-top: 12px;
             padding: 12px;
             background: #f8fafc;
-            border: 1px solid #cbd5e1;
+            border: 1px solid #93c5fd;
             border-radius: 12px;
             display: none;
+            position: relative;
+            z-index: 2;
         }
         .day-editor.active { display: block; }
         .summary-row {
@@ -551,7 +591,7 @@ def read_root():
                 </div>
             </div>
 
-            <!-- ③ 条件・曜日・日別時間設定 -->
+            <!-- ③ 条件・曜日・日別時間＆時間帯設定 -->
             <div id="tab-settings" class="tab-content">
                 <div class="card">
                     <h3 class="card-title">🎯 目標・期間・開始曜日・週上限</h3>
@@ -590,17 +630,17 @@ def read_root():
                 </div>
 
                 <div class="card">
-                    <h3 class="card-title">🕒 曜日ごとの入れる時間 (0〜16h)</h3>
+                    <h3 class="card-title">🕒 曜日ごとの入れる時間・時間帯</h3>
                     <div style="font-size:12px; color:#64748b; margin-bottom:6px;">
-                        曜日ごとに入れる時間を設定できます（0にするとその曜日は休み扱い）。
+                        曜日ごとに上限時間（0〜16h、0で休み）と入れる時間帯を設定できます。
                     </div>
-                    <div class="weekday-grid" id="weekdayHoursGrid"></div>
+                    <div class="weekday-list" id="weekdaySettingsList"></div>
                 </div>
 
                 <div class="card">
-                    <h3 class="card-title">🚫 休み・日にちごとの入れる時間カレンダー</h3>
+                    <h3 class="card-title">🚫 休み・日にちごとの時間＆時間帯カレンダー</h3>
                     <div style="font-size:12px; color:#64748b; margin-bottom:6px;">
-                        日付をタップすると、その日に入れる時間や「休み」を個別に設定できます。
+                        日付をタップすると、その日の「休み」「入れる時間」「入れる時間帯」を設定できます。
                     </div>
                     <div style="display:grid; grid-template-columns: repeat(7, 1fr); text-align:center; font-size:11px; color:#94a3b8; font-weight:700; margin-bottom:4px;">
                         <div style="color:#dc2626;">日</div><div>月</div><div>火</div><div>水</div><div>木</div><div>金</div><div style="color:#2563eb;">土</div>
@@ -608,25 +648,41 @@ def read_root():
                     <div class="calendar-grid" id="holidayPickerGrid"></div>
 
                     <div class="day-editor" id="dayEditor">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
                             <strong style="font-size:13px; color:#0f172a;" id="editingDayTitle">1日 (日) の設定</strong>
                             <button type="button" class="btn-remove" style="background:#e2e8f0; color:#334155;" onclick="closeDayEditor()">閉じる</button>
                         </div>
-                        <div class="form-group" style="margin-bottom:8px;">
-                            <label>この日に入れる時間</label>
-                            <select id="dayHourSelect" onchange="applyDayHourSelection()">
-                                <option value="auto">曜日設定に従う（標準）</option>
-                                <option value="0">休み（0時間）</option>
-                                <option value="2">2時間</option>
-                                <option value="3">3時間</option>
-                                <option value="4">4時間</option>
-                                <option value="5">5時間</option>
-                                <option value="6">6時間</option>
-                                <option value="7">7時間</option>
-                                <option value="8">8時間</option>
-                            </select>
+                        <div class="form-grid-2">
+                            <div class="form-group" style="margin-bottom:8px;">
+                                <label>入れる時間</label>
+                                <select id="dayHourSelect" onchange="applyDayHourSelection()">
+                                    <option value="auto">曜日設定に従う</option>
+                                    <option value="0">休み（0時間）</option>
+                                    <option value="2">2時間</option>
+                                    <option value="3">3時間</option>
+                                    <option value="4">4時間</option>
+                                    <option value="5">5時間</option>
+                                    <option value="6">6時間</option>
+                                    <option value="7">7時間</option>
+                                    <option value="8">8時間</option>
+                                </select>
+                            </div>
+                            <div class="form-group" style="margin-bottom:8px;">
+                                <label>入れる時間帯</label>
+                                <select id="daySlotSelect" onchange="applyDaySlotSelection()">
+                                    <option value="inherit">曜日設定に従う</option>
+                                    <option value="any">終日 / 指定なし</option>
+                                    <option value="morning">朝・昼 (09:00〜14:00)</option>
+                                    <option value="afternoon">午後 (13:00〜18:00)</option>
+                                    <option value="evening">夕方・夜 (17:00〜22:00)</option>
+                                    <option value="night">深夜 (22:00〜03:00)</option>
+                                </select>
+                            </div>
                         </div>
-                        <button type="button" class="btn-add" style="margin-bottom:0;" onclick="toggleDayRest()">休み希望をトグル切替</button>
+                        <div class="form-grid-2">
+                            <button type="button" class="btn-add" style="margin-bottom:0;" onclick="toggleDayRest()">休み希望を切替</button>
+                            <button type="button" class="btn-add" style="margin-bottom:0;" onclick="resetDayCustom()">曜日設定に戻す</button>
+                        </div>
                     </div>
                 </div>
 
@@ -658,13 +714,27 @@ def read_root():
 
     <script>
         const WEEKDAY_NAMES = ['日', '月', '火', '水', '木', '金', '土'];
+        const TIMESLOT_LABELS = {
+            any: '終日',
+            morning: '朝昼',
+            afternoon: '午後',
+            evening: '夕夜',
+            night: '深夜'
+        };
 
-        // 休み希望日（0始まり）
         let unavailableDays = new Set([4, 11, 14, 19]);
-        // 曜日ごとの入れる時間（0=日 〜 6=土）
         let weekdayHours = { 0: 6, 1: 4, 2: 4, 3: 4, 4: 4, 5: 5, 6: 6 };
-        // 日にちごとの入れる時間指定（0始まり -> 時間）
+        let weekdayTimeslots = {
+            0: 'any',
+            1: 'evening',
+            2: 'evening',
+            3: 'evening',
+            4: 'evening',
+            5: 'evening',
+            6: 'any'
+        };
         let dayCustomHours = {};
+        let dayCustomTimeslots = {};
         let selectedDayIndex = null;
         let latestSchedule = [];
         let jobCounter = 0;
@@ -677,7 +747,7 @@ def read_root():
             if (tabName === 'calendar') {
                 renderMainCalendar();
             } else if (tabName === 'settings') {
-                renderWeekdayHoursInputs();
+                renderWeekdaySettingsInputs();
                 renderHolidayPicker();
             }
         }
@@ -698,12 +768,21 @@ def read_root():
             const days = getDaysInMonth();
             document.getElementById('calDaysLabel').innerText = days + '日間';
             unavailableDays = new Set([...unavailableDays].filter(d => d < days));
-            const nextCustom = {};
+
+            const nextHours = {};
             Object.keys(dayCustomHours).forEach(k => {
                 const n = parseInt(k, 10);
-                if (!isNaN(n) && n < days) nextCustom[n] = dayCustomHours[k];
+                if (!isNaN(n) && n < days) nextHours[n] = dayCustomHours[k];
             });
-            dayCustomHours = nextCustom;
+            dayCustomHours = nextHours;
+
+            const nextSlots = {};
+            Object.keys(dayCustomTimeslots).forEach(k => {
+                const n = parseInt(k, 10);
+                if (!isNaN(n) && n < days) nextSlots[n] = dayCustomTimeslots[k];
+            });
+            dayCustomTimeslots = nextSlots;
+
             if (selectedDayIndex !== null && selectedDayIndex >= days) {
                 closeDayEditor();
             }
@@ -711,22 +790,23 @@ def read_root():
             renderMainCalendar();
         }
 
-        function renderWeekdayHoursInputs() {
-            const grid = document.getElementById('weekdayHoursGrid');
-            grid.innerHTML = '';
+        function renderWeekdaySettingsInputs() {
+            const list = document.getElementById('weekdaySettingsList');
+            list.innerHTML = '';
             for (let w = 0; w < 7; w++) {
-                const box = document.createElement('div');
-                box.className = 'weekday-box';
+                const row = document.createElement('div');
+                row.className = 'weekday-row';
 
                 const lbl = document.createElement('div');
                 lbl.className = 'weekday-label' + (w === 0 ? ' sun' : w === 6 ? ' sat' : '');
-                lbl.innerText = WEEKDAY_NAMES[w];
+                lbl.innerText = WEEKDAY_NAMES[w] + '曜';
 
                 const inp = document.createElement('input');
                 inp.type = 'number';
                 inp.min = '0';
                 inp.max = '16';
                 inp.className = 'weekday-input';
+                inp.title = WEEKDAY_NAMES[w] + '曜日の入れる時間(h)';
                 inp.value = weekdayHours[w] ?? 5;
                 inp.onchange = () => {
                     const v = Math.max(0, Math.min(16, parseInt(inp.value, 10) || 0));
@@ -735,31 +815,55 @@ def read_root():
                     renderHolidayPicker();
                 };
 
-                box.appendChild(lbl);
-                box.appendChild(inp);
-                grid.appendChild(box);
+                const sel = document.createElement('select');
+                sel.className = 'weekday-slot-select';
+                const currentSlot = weekdayTimeslots[w] || 'any';
+                sel.innerHTML = `
+                    <option value="any" ${currentSlot === 'any' ? 'selected' : ''}>終日 / 指定なし</option>
+                    <option value="morning" ${currentSlot === 'morning' ? 'selected' : ''}>朝・昼 (09:00〜14:00)</option>
+                    <option value="afternoon" ${currentSlot === 'afternoon' ? 'selected' : ''}>午後 (13:00〜18:00)</option>
+                    <option value="evening" ${currentSlot === 'evening' ? 'selected' : ''}>夕方・夜 (17:00〜22:00)</option>
+                    <option value="night" ${currentSlot === 'night' ? 'selected' : ''}>深夜 (22:00〜03:00)</option>
+                `;
+                sel.onchange = () => {
+                    weekdayTimeslots[w] = sel.value;
+                    renderHolidayPicker();
+                };
+
+                row.appendChild(lbl);
+                row.appendChild(inp);
+                row.appendChild(sel);
+                list.appendChild(row);
             }
         }
 
         function openDayEditor(dayIdx) {
             selectedDayIndex = dayIdx;
             const wName = WEEKDAY_NAMES[getWeekdayForDay(dayIdx)];
-            document.getElementById('editingDayTitle').innerText = `${dayIdx + 1}日 (${wName}) の時間設定`;
+            document.getElementById('editingDayTitle').innerText = `${dayIdx + 1}日 (${wName}) の設定`;
 
-            const sel = document.getElementById('dayHourSelect');
-            if (unavailableDays.has(dayIdx)) {
-                sel.value = '0';
+            const hourSel = document.getElementById('dayHourSelect');
+            if (unavailableDays.has(dayIdx) || dayCustomHours[dayIdx] === 0) {
+                hourSel.value = '0';
             } else if (dayCustomHours[dayIdx] !== undefined) {
-                sel.value = String(dayCustomHours[dayIdx]);
+                hourSel.value = String(dayCustomHours[dayIdx]);
             } else {
-                sel.value = 'auto';
+                hourSel.value = 'auto';
             }
-            document.getElementById('dayEditor').classList.add('active');
+
+            const slotSel = document.getElementById('daySlotSelect');
+            slotSel.value = dayCustomTimeslots[dayIdx] || 'inherit';
+
+            const editor = document.getElementById('dayEditor');
+            editor.classList.add('active');
+            renderHolidayPicker();
+            editor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
         }
 
         function closeDayEditor() {
             selectedDayIndex = null;
             document.getElementById('dayEditor').classList.remove('active');
+            renderHolidayPicker();
         }
 
         function applyDayHourSelection() {
@@ -778,9 +882,21 @@ def read_root():
             renderHolidayPicker();
         }
 
+        function applyDaySlotSelection() {
+            if (selectedDayIndex === null) return;
+            const val = document.getElementById('daySlotSelect').value;
+            if (val === 'inherit') {
+                delete dayCustomTimeslots[selectedDayIndex];
+            } else {
+                dayCustomTimeslots[selectedDayIndex] = val;
+            }
+            renderHolidayPicker();
+        }
+
         function toggleDayRest() {
             if (selectedDayIndex === null) return;
-            if (unavailableDays.has(selectedDayIndex)) {
+            const isRest = unavailableDays.has(selectedDayIndex) || dayCustomHours[selectedDayIndex] === 0;
+            if (isRest) {
                 unavailableDays.delete(selectedDayIndex);
                 if (dayCustomHours[selectedDayIndex] === 0) {
                     delete dayCustomHours[selectedDayIndex];
@@ -790,7 +906,14 @@ def read_root():
                 dayCustomHours[selectedDayIndex] = 0;
             }
             openDayEditor(selectedDayIndex);
-            renderHolidayPicker();
+        }
+
+        function resetDayCustom() {
+            if (selectedDayIndex === null) return;
+            unavailableDays.delete(selectedDayIndex);
+            delete dayCustomHours[selectedDayIndex];
+            delete dayCustomTimeslots[selectedDayIndex];
+            openDayEditor(selectedDayIndex);
         }
 
         function renderHolidayPicker() {
@@ -799,16 +922,21 @@ def read_root():
             grid.innerHTML = '';
 
             for (let d = 0; d < days; d++) {
-                const wName = WEEKDAY_NAMES[getWeekdayForDay(d)];
+                const wIdx = getWeekdayForDay(d);
+                const wName = WEEKDAY_NAMES[wIdx];
                 const isRest = unavailableDays.has(d) || dayCustomHours[d] === 0;
-                const hasCustom = !isRest && dayCustomHours[d] !== undefined;
+                const hasCustom = !isRest && (dayCustomHours[d] !== undefined || dayCustomTimeslots[d] !== undefined);
                 const effectiveHours = isRest
                     ? 0
-                    : (dayCustomHours[d] !== undefined ? dayCustomHours[d] : (weekdayHours[getWeekdayForDay(d)] ?? 5));
+                    : (dayCustomHours[d] !== undefined ? dayCustomHours[d] : (weekdayHours[wIdx] ?? 5));
+                const effectiveSlotCode = dayCustomTimeslots[d] || weekdayTimeslots[wIdx] || 'any';
+                const slotShort = TIMESLOT_LABELS[effectiveSlotCode] || '終日';
 
                 const cell = document.createElement('div');
-                cell.className = 'cal-day' + (isRest ? ' rest-day' : hasCustom ? ' custom-hours' : '');
-                cell.onclick = () => openDayEditor(d);
+                cell.className = 'cal-day'
+                    + (selectedDayIndex === d ? ' selected-day' : '')
+                    + (isRest ? ' rest-day' : hasCustom ? ' custom-hours' : '');
+                cell.addEventListener('click', () => openDayEditor(d));
 
                 const top = document.createElement('div');
                 top.className = 'day-num';
@@ -816,7 +944,7 @@ def read_root():
 
                 const tag = document.createElement('div');
                 tag.className = 'shift-tag';
-                tag.innerText = isRest ? '休み' : `${effectiveHours}h`;
+                tag.innerText = isRest ? '休み' : `${effectiveHours}h/${slotShort}`;
 
                 cell.appendChild(top);
                 cell.appendChild(tag);
@@ -910,8 +1038,10 @@ def read_root():
             }
 
             const wdPayload = {};
+            const wdSlotPayload = {};
             Object.keys(weekdayHours).forEach(k => {
                 wdPayload[String(k)] = parseInt(weekdayHours[k], 10) || 0;
+                wdSlotPayload[String(k)] = weekdayTimeslots[k] || 'any';
             });
 
             const dayPayload = {};
@@ -919,12 +1049,19 @@ def read_root():
                 dayPayload[String(k)] = parseInt(dayCustomHours[k], 10) || 0;
             });
 
+            const daySlotPayload = {};
+            Object.keys(dayCustomTimeslots).forEach(k => {
+                daySlotPayload[String(k)] = dayCustomTimeslots[k];
+            });
+
             const payload = {
                 target_amount: targetAmount,
                 days_in_month: daysInMonth,
                 start_weekday: startWeekday,
                 weekday_hours: wdPayload,
+                weekday_timeslots: wdSlotPayload,
                 day_custom_hours: dayPayload,
+                day_custom_timeslots: daySlotPayload,
                 jobs: jobs,
                 unavailable_days: Array.from(unavailableDays),
                 max_shifts_per_week_total: maxShiftsTotal
@@ -995,7 +1132,8 @@ def read_root():
             });
 
             for (let d = 1; d <= days; d++) {
-                const wName = WEEKDAY_NAMES[getWeekdayForDay(d - 1)];
+                const wIdx = getWeekdayForDay(d - 1);
+                const wName = WEEKDAY_NAMES[wIdx];
                 const cell = document.createElement('div');
                 cell.className = 'cal-day';
 
@@ -1012,9 +1150,10 @@ def read_root():
                     cell.appendChild(tag);
                 } else if (shiftMap[d]) {
                     cell.classList.add('has-shift');
+                    const slotShort = TIMESLOT_LABELS[shiftMap[d].timeslot] || '終日';
                     const tag = document.createElement('div');
                     tag.className = 'shift-tag';
-                    tag.innerText = `${shiftMap[d].job_name} ${shiftMap[d].hours}h`;
+                    tag.innerText = `${shiftMap[d].job_name} ${shiftMap[d].hours}h(${slotShort})`;
                     cell.appendChild(tag);
                 }
 
@@ -1025,7 +1164,7 @@ def read_root():
         window.onload = () => {
             addJobRow({ job_id: 'job_a', name: 'カフェA', hourly_wage: 1200, hours_per_shift: 5, max_days_per_week: 3, priority: 4 });
             addJobRow({ job_id: 'job_b', name: '居酒屋B', hourly_wage: 1400, hours_per_shift: 5, max_days_per_week: 3, priority: 3 });
-            renderWeekdayHoursInputs();
+            renderWeekdaySettingsInputs();
             renderHolidayPicker();
             calculateShifts();
         };
